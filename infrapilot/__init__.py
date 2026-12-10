@@ -1,0 +1,1 @@
+"""InfraPilot agent application."""

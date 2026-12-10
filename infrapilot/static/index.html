@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InfraPilot Demo</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #172033; background: #f3f6fb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 40px 18px; }
+    main { width: min(820px, 100%); margin: 0 auto; }
+    h1 { margin: 0 0 8px; font-size: 30px; }
+    .intro { margin: 0 0 24px; color: #536176; }
+    .card { background: #fff; border: 1px solid #dce3ee; border-radius: 12px; padding: 22px; margin: 16px 0; box-shadow: 0 5px 18px #1720330a; }
+    label { display: block; font-weight: 650; margin: 14px 0 7px; }
+    input, textarea { width: 100%; border: 1px solid #bdc8d8; border-radius: 7px; padding: 11px 12px; font: inherit; }
+    textarea { resize: vertical; min-height: 92px; }
+    .hint { color: #65748a; font-size: 13px; margin: 7px 0 0; }
+    button { border: 0; border-radius: 7px; padding: 11px 16px; font: inherit; font-weight: 650; cursor: pointer; background: #155eef; color: white; }
+    button.secondary { color: #26354b; background: #e8edf5; }
+    button.reject { background: #b42318; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+    .response { white-space: pre-wrap; line-height: 1.55; overflow-wrap: anywhere; }
+    .meta { color: #526176; font-size: 14px; }
+    .error { color: #b42318; }
+    .approval { border-left: 4px solid #e5a000; padding-left: 14px; margin-top: 18px; }
+    a { color: #155eef; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>InfraPilot</h1>
+    <p class="intro">Send an operations prompt to the agent and inspect its response and tool use.</p>
+    <section class="card">
+      <form id="command-form">
+        <label for="agent-key">Agent API key</label>
+        <input id="agent-key" type="password" autocomplete="off" required>
+        <p class="hint">Used only in this page to call the local API. It is not saved.</p>
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" minlength="3" maxlength="2000" placeholder="Ask InfraPilot" required></textarea>
+        <div class="actions"><button id="submit" type="submit">Ask InfraPilot</button></div>
+      </form>
+    </section>
+
+    <section id="result-card" class="card" hidden>
+      <h2>Agent response</h2>
+      <p id="answer" class="response"></p>
+      <p id="tool-trace" class="meta"></p>
+      <div id="approval" class="approval" hidden>
+        <h3>Human approval required</h3>
+        <p id="approval-summary"></p>
+        <label for="approver-key">Approver API key</label>
+        <input id="approver-key" type="password" autocomplete="off">
+        <p class="hint">Required only to approve or reject this rollback. Not saved.</p>
+        <label for="decision-note">Decision note (optional)</label>
+        <input id="decision-note" maxlength="1000" placeholder="Reviewed the proposed rollback">
+        <div id="approval-actions" class="actions">
+          <button id="approve" type="button">Approve and resume</button>
+          <button id="reject" class="reject" type="button">Reject</button>
+        </div>
+        <p id="approval-result" class="meta"></p>
+        <details id="execution-details" hidden>
+          <summary>Execution details</summary>
+          <p id="execution-details-text" class="meta response"></p>
+        </details>
+      </div>
+      <p id="request-error" class="error" role="alert"></p>
+    </section>
+  </main>
+  <script>
+    const form = document.querySelector("#command-form");
+    const submitButton = document.querySelector("#submit");
+    const resultCard = document.querySelector("#result-card");
+    let pendingApprovalId = null;
+    let pendingTargetVersion = null;
+
+    function showError(target, message) {
+      target.textContent = message;
+    }
+
+    async function readResponse(response) {
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body);
+        throw new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
+      }
+      return body;
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      submitButton.disabled = true;
+      submitButton.textContent = "Thinking…";
+      resultCard.hidden = false;
+      document.querySelector("#answer").textContent = "";
+      document.querySelector("#tool-trace").textContent = "";
+      document.querySelector("#request-error").textContent = "";
+      document.querySelector("#approval").hidden = true;
+      document.querySelector("#approval-actions").hidden = false;
+      document.querySelector("#approval-result").textContent = "";
+      document.querySelector("#execution-details").hidden = true;
+      document.querySelector("#execution-details-text").textContent = "";
+      pendingApprovalId = null;
+      pendingTargetVersion = null;
+      try {
+        const response = await fetch("/agent/commands", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Agent-API-Key": document.querySelector("#agent-key").value
+          },
+          body: JSON.stringify({ prompt: document.querySelector("#prompt").value })
+        });
+        const data = await readResponse(response);
+        document.querySelector("#answer").textContent = data.answer;
+        const tools = data.tools_used?.length ? data.tools_used.join(", ") : "No tools called";
+        document.querySelector("#tool-trace").textContent = `Tools: ${tools} · Tool rounds: ${data.tool_rounds}`;
+        if (data.approval_required && data.approval_id) {
+          pendingApprovalId = data.approval_id;
+          pendingTargetVersion = data.target_version;
+          const approvalBox = document.querySelector("#approval");
+          const summary = document.querySelector("#approval-summary");
+          summary.textContent = `Rollback ${data.current_version || "current version"} → ${data.target_version || "target version"}. Approval ID: ${data.approval_id}`;
+          if (data.approval_url) {
+            const link = document.createElement("a");
+            link.href = data.approval_url;
+            link.textContent = "Open approval details";
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            summary.append(" ", link);
+          }
+          approvalBox.hidden = false;
+        }
+      } catch (error) {
+        showError(document.querySelector("#request-error"), error.message);
+      } finally {
+        submitButton.disabled = false;
+        submitButton.textContent = "Ask InfraPilot";
+      }
+    });
+
+    async function decideApproval(decision) {
+      const output = document.querySelector("#approval-result");
+      const key = document.querySelector("#approver-key").value;
+      if (!pendingApprovalId) return;
+      output.textContent = decision === "approve"
+        ? "Submitting approval and resuming the paused rollback…"
+        : "Submitting rejection…";
+      document.querySelector("#approve").disabled = true;
+      document.querySelector("#reject").disabled = true;
+      try {
+        const response = await fetch(`/rollback-approvals/${pendingApprovalId}/${decision}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Approver-API-Key": key },
+          body: JSON.stringify({ decision_note: document.querySelector("#decision-note").value || null })
+        });
+        const data = await readResponse(response);
+        output.textContent = `Approval status: ${data.status}`;
+        if (data.execution_details) {
+          document.querySelector("#execution-details-text").textContent = data.execution_details;
+          document.querySelector("#execution-details").hidden = false;
+        }
+        if (data.status === "completed") {
+          document.querySelector("#answer").textContent =
+            `Rollback to ${pendingTargetVersion || "the approved version"} completed successfully after human approval.`;
+          document.querySelector("#approval-actions").hidden = true;
+        } else if (data.status === "rejected") {
+          document.querySelector("#answer").textContent = "The rollback proposal was rejected. No deployment was started.";
+          document.querySelector("#approval-actions").hidden = true;
+        } else if (["failed", "interrupted", "expired"].includes(data.status)) {
+          document.querySelector("#answer").textContent = `Rollback approval finished with status: ${data.status}.`;
+          document.querySelector("#approval-actions").hidden = true;
+        }
+      } catch (error) {
+        output.textContent = error.message;
+      } finally {
+        document.querySelector("#approve").disabled = false;
+        document.querySelector("#reject").disabled = false;
+      }
+    }
+
+    document.querySelector("#approve").addEventListener("click", () => decideApproval("approve"));
+    document.querySelector("#reject").addEventListener("click", () => decideApproval("reject"));
+  </script>
+</body>
+</html>
